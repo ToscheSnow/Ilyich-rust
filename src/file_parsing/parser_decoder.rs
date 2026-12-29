@@ -13,13 +13,22 @@ pub enum ASCII {
 }
 
 pub struct BencodeDecoder {
-  buf: Vec<u8>,
+  buf: Bytes,
   pos: usize,
+  depth: usize,
+  nodes: usize,
+  pub info_range: Option<std::ops::Range<usize>>,
 }
 
 impl BencodeDecoder {
-  pub fn new(buf: Vec<u8>) -> Self {
-    Self { buf, pos: 0 }
+  pub fn new(buf: impl Into<Bytes>) -> Self {
+    Self {
+      buf: buf.into(),
+      pos: 0,
+      depth: 0,
+      nodes: 0,
+      info_range: None,
+    }
   }
 
   // check if any remaining bytes
@@ -47,7 +56,7 @@ impl BencodeDecoder {
     }
 
     // Mirrors TS `subarray` but creates an efficient referenced `Bytes` slice
-    let bytes = Bytes::copy_from_slice(&self.buf[self.pos..end]);
+    let bytes = self.buf.slice(self.pos..end);
     self.pos = end;
 
     Ok(bytes)
@@ -100,6 +109,9 @@ impl BencodeDecoder {
     }
 
     // get number in base 10
+    if !Self::is_digit(self.peek()?) {
+      return Err("Empty integer".into());
+    }
     while !self.done() && Self::is_digit(self.peek()?) {
       let next_byte = self.next()?;
       num = num
@@ -190,7 +202,11 @@ impl BencodeDecoder {
         String::from_utf8(key_bytes.to_vec()).map_err(|_| "Invalid UTF-8 dictionary key")?;
       last_key_bytes = Some(key_bytes);
 
+      let start = self.pos;
       let val = self.parse_value()?;
+      if self.depth == 1 && key == "info" {
+        self.info_range = Some(start..self.pos);
+      }
       res.insert(key, val);
     }
 
@@ -200,6 +216,17 @@ impl BencodeDecoder {
 
   // choose functions to execute recursively for nested structures
   fn parse_value(&mut self) -> Result<BencodeVal, String> {
+    self.nodes += 1;
+    if self.depth >= 32 || self.nodes > 500_000 {
+      return Err("Bencode limit exceeded".into());
+    }
+    self.depth += 1;
+    let value = self.parse_inner();
+    self.depth -= 1;
+    value
+  }
+
+  fn parse_inner(&mut self) -> Result<BencodeVal, String> {
     if self.done() {
       return Err("unexpected EOF".into());
     }
@@ -222,6 +249,11 @@ impl BencodeDecoder {
   }
 
   // general parsing function for torrent files
+  pub fn parse_prefix(&mut self) -> Result<(BencodeVal, usize), String> {
+    let value = self.parse_value()?;
+    Ok((value, self.pos))
+  }
+
   pub fn parse(&mut self) -> Result<BencodeVal, String> {
     let val = self.parse_value()?;
     if !self.done() {

@@ -21,7 +21,7 @@ pub fn parse_peer_event(message: Bytes) -> Result<PeerEvent, String> {
       PeerEvent::HAVE(piece_idx)
     }
 
-    5 => PeerEvent::BITFIELD(Bytes::copy_from_slice(&message[1..])),
+    5 => PeerEvent::BITFIELD(message.slice(1..)),
 
     6 => {
       if message.len() != 13 {
@@ -41,7 +41,7 @@ pub fn parse_peer_event(message: Bytes) -> Result<PeerEvent, String> {
       PeerEvent::PIECE {
         piece_idx: u32::from_be_bytes(message[1..5].try_into().unwrap()),
         offset: u32::from_be_bytes(message[5..9].try_into().unwrap()),
-        block: Bytes::copy_from_slice(&message[9..]),
+        block: message.slice(9..),
       }
     }
 
@@ -70,7 +70,7 @@ pub fn parse_peer_event(message: Bytes) -> Result<PeerEvent, String> {
           message.len()
         ));
       }
-      PeerEvent::EXTENDED(message[1])
+      PeerEvent::EXTENDED(message[1], message.slice(2..))
     }
 
     _ => {

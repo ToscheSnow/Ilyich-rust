@@ -1,6 +1,7 @@
 use std::{collections::HashMap, vec};
 
-use bytes::{Bytes, BytesMut};
+use super::assembly::Assembly;
+use bytes::Bytes;
 use tokio::{
   sync::mpsc::{self, UnboundedSender},
   task::JoinHandle,
@@ -21,9 +22,8 @@ use crate::{
     client::BLOCK_SIZE,
     peer::{PeerCommand, PeerHandle},
   },
-  pieces::{bitfield::add_piece, piece_geometry::PieceGeometry},
+  pieces::piece_geometry::PieceGeometry,
   recon::Recon,
-  stats::format_bytes,
 };
 
 #[derive(Clone)]
@@ -54,8 +54,9 @@ pub struct PieceManager {
   incoming_rx: mpsc::Receiver<PieceManagerMessage>,
 
   geometry: PieceGeometry,
-  verified_pieces: Vec<u8>,
-  blocks: HashMap<(u32, u32), Bytes>,
+  check_limit: usize,
+  upload_read_limit: usize,
+  blocks: HashMap<u32, Assembly>,
 
   //comms
   storage_tx: UnboundedSender<StorageMessage>,
@@ -123,17 +124,9 @@ impl PieceManager {
       recon,
     } = comms;
 
-    let verified_pieces: Vec<u8> = vec![0u8; ((total_pieces + 7) >> 3) as usize];
-    const CACHE_BUDGET: usize = 32 * 1024 * 1024; // 64 MiB
+    const CACHE_BUDGET: usize = 16 * 1024 * 1024;
 
-    let cache_size = (CACHE_BUDGET / piece_length.max(1) as usize).clamp(4, 256);
-
-    println!(
-      "😈 Total download size: {}",
-      format_bytes(piece_length * total_pieces as u64)
-    );
-    println!("🍕 Piece Length: {}", format_bytes(piece_length as u64));
-    println!("Piece count: {}", total_pieces);
+    let cache_size = (CACHE_BUDGET / piece_length.max(1) as usize).clamp(1, 256);
 
     let manager: PieceManager = PieceManager {
       downloaded_completed: false,
@@ -144,7 +137,8 @@ impl PieceManager {
       storage_tx,
       geometry,
       piece_hashes,
-      verified_pieces,
+      check_limit: cache_size.min(MAX_CONCURRENT_CHECKS),
+      upload_read_limit: cache_size.min(16),
       blocks: HashMap::new(),
       recon,
       senders: HashMap::new(),
@@ -185,14 +179,22 @@ impl PieceManager {
                 None => {
                   // add this person to pending
                   let piece_idx = incoming_request.piece_idx;
+                  if self.pending_requests.len() >= self.upload_read_limit
+                    && !self.pending_requests.contains_key(&piece_idx)
+                  {
+                    continue;
+                  }
                   let key = (incoming_request, peer);
                   let pending_reqs = self.pending_requests.entry(piece_idx).or_default();
 
+                  if pending_reqs.len() >= 256 {
+                    continue;
+                  }
                   pending_reqs.push(key);
 
                   // only request if storage request hasnt been sent already
                   if pending_reqs.len() == 1 {
-                    self
+                    let _ = self
                       .storage_tx
                       .send(StorageMessage::Command(ReadPiece(BlockMeta {
                         piece_idx,
@@ -257,25 +259,26 @@ impl PieceManager {
                 continue;
               }
 
-              let key = (piece_idx, offset);
+              let length = self.geometry.get_piece_length(piece_idx) as usize;
+              let assembled_piece = if length <= BLOCK_SIZE as usize {
+                block
+              } else {
+                let piece = self
+                  .blocks
+                  .entry(piece_idx)
+                  .or_insert_with(|| Assembly::new(length));
+                if !piece.insert(offset as usize, &block) {
+                  continue;
+                }
+                self.blocks.remove(&piece_idx).unwrap().finish()
+              };
+              self.states[piece_idx as usize] = PieceState::Verifying;
 
-              if self.blocks.contains_key(&key) {
-                continue; // duplicate, keep the first
-              }
-
-              self.blocks.insert(key, block);
-
-              if self.have_all_blocks(piece_idx) {
-                let assembled_piece = self.assemble_piece(piece_idx);
-                self.clear_piece_blocks(piece_idx); // frees memory, no leak 🧠
-                self.states[piece_idx as usize] = PieceState::Verifying;
-
-                let _ = self.validator_tx.send(ValidatorCommand::VerifyPiece {
-                  piece_idx,
-                  data: assembled_piece,
-                  expected_hash: self.expected_hash(piece_idx),
-                });
-              }
+              let _ = self.validator_tx.send(ValidatorCommand::VerifyPiece {
+                piece_idx,
+                data: assembled_piece,
+                expected_hash: self.expected_hash(piece_idx),
+              });
             }
 
             PieceManagerMessage::StorageResult(StorageResult::WriteResult {
@@ -290,7 +293,6 @@ impl PieceManager {
                 Ok(_) => {
                   self.write_retries.remove(&piece_idx);
                   self.states[piece_idx as usize] = PieceState::Complete;
-                  add_piece(&mut self.verified_pieces, piece_idx as usize);
                   self.downloaded_piece_counter += 1;
                   self.recon.announce(TorrentEvent::PieceComplete(
                     piece_idx,
@@ -303,7 +305,7 @@ impl PieceManager {
                   *tries += 1;
                   if *tries > MAX_WRITE_RETRIES {
                     eprintln!("giving up writing piece {piece_idx}");
-                    continue;
+                    return;
                   }
                   let _ =
                     self
@@ -341,7 +343,6 @@ impl PieceManager {
 
                 (PieceState::Verifying, false) => {
                   self.states[piece_idx as usize] = PieceState::Downloading;
-                  self.clear_piece_blocks(piece_idx);
                   self.recon.announce(TorrentEvent::PieceFail(piece_idx)); // see note 1
                 }
 
@@ -355,11 +356,11 @@ impl PieceManager {
     })
   }
 
-  pub async fn run(mut self) {
+  pub fn run(mut self) -> JoinHandle<()> {
     self.states.fill(PieceState::Checking);
     println!("Checking for existing files ⏳");
     self.start_next_checks();
-    self.spawn();
+    self.spawn()
   }
 
   fn state_of(&self, piece_idx: u32) -> Option<PieceState> {
@@ -372,7 +373,7 @@ impl PieceManager {
   }
 
   fn start_next_checks(&mut self) {
-    while self.checks_in_flight < MAX_CONCURRENT_CHECKS && self.check_cursor < self.total_pieces {
+    while self.checks_in_flight < self.check_limit && self.check_cursor < self.total_pieces {
       let piece_idx = self.check_cursor;
       self.check_cursor += 1;
       self.checks_in_flight += 1;
@@ -394,7 +395,6 @@ impl PieceManager {
 
     if ok {
       self.states[piece_idx as usize] = PieceState::Complete;
-      add_piece(&mut self.verified_pieces, piece_idx as usize);
       self.downloaded_piece_counter += 1;
       self.recon.announce(TorrentEvent::Exists(
         piece_idx,
@@ -402,6 +402,7 @@ impl PieceManager {
       ));
     } else {
       self.states[piece_idx as usize] = PieceState::Downloading;
+      self.recon.announce(TorrentEvent::Missing(piece_idx));
     }
 
     self.start_next_checks();
@@ -410,60 +411,6 @@ impl PieceManager {
       self.complete_download_handler(); // everything was already on disk
     }
   }
-
-  fn clear_piece_blocks(&mut self, piece_idx: u32) {
-    let block_count = self.geometry.get_block_count(piece_idx);
-
-    for i in 0..block_count {
-      let offset = i * BLOCK_SIZE as u32;
-      self.blocks.remove(&(piece_idx, offset));
-    }
-  }
-
-  fn assemble_piece(&self, piece_idx: u32) -> Bytes {
-    let mut buf = BytesMut::with_capacity(self.geometry.get_piece_length(piece_idx) as usize);
-    let blocks = self.geometry.get_block_count(piece_idx);
-
-    for block_idx in 0..blocks {
-      let key = (piece_idx, block_idx * BLOCK_SIZE as u32);
-      let block = self.blocks.get(&key).unwrap();
-
-      buf.extend_from_slice(block);
-    }
-
-    buf.freeze()
-  }
-
-  fn have_all_blocks(&self, piece_idx: u32) -> bool {
-    let num_blocks = self.geometry.get_block_count(piece_idx);
-
-    for block_idx in 0..num_blocks {
-      let key = (piece_idx, block_idx * BLOCK_SIZE as u32);
-      if !self.blocks.contains_key(&key) {
-        return false;
-      }
-    }
-
-    true
-  }
-
-  // pub fn all_offsets(&self, piece_idx: u32) -> Option<Vec<u32>> {
-  //   if has_piece(&self.verified_pieces, piece_idx as usize) {
-  //     return None;
-  //   }
-  //   let mut offs = Vec::new();
-
-  //   for block_idx in (0..self.geometry.get_block_count(piece_idx)).rev() {
-  //     if !self
-  //       .blocks
-  //       .contains_key(&(piece_idx, block_idx * BLOCK_SIZE as u32))
-  //     {
-  //       offs.push(block_idx * BLOCK_SIZE as u32);
-  //     }
-  //   }
-
-  //   Some(offs)
-  // }
 
   fn complete_download_handler(&mut self) {
     if self.downloaded_completed {

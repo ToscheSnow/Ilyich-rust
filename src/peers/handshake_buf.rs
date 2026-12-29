@@ -1,6 +1,6 @@
 use bytes::{Bytes, BytesMut};
 
-pub fn handshake_buf(info_hash: Bytes, client_id: &[u8]) -> Bytes {
+pub fn handshake_buf(info_hash: Bytes, client_id: &[u8], extensions: bool) -> Bytes {
   let mut buf = BytesMut::zeroed(68);
   // write pstrlen ie 1 byte
   buf[0] = 0x13;
@@ -13,9 +13,9 @@ pub fn handshake_buf(info_hash: Bytes, client_id: &[u8]) -> Bytes {
   //20 to 27 are reserved
   //already reserved to zero
   //advertise extensions
-  buf[25] = 0x10;
-  //advertise dht
-  buf[27] = 0x01;
+  if extensions {
+    buf[25] = 0x10;
+  }
 
   //20 bytes for the info_hash
   buf[28..48].copy_from_slice(&info_hash);

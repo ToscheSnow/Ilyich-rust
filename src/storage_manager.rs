@@ -52,8 +52,7 @@ impl StorageManager {
     mut worker: FileWorker,
     manager_tx: mpsc::Sender<PieceManagerMessage>,
   ) -> std::io::Result<(Self, mpsc::UnboundedSender<StorageMessage>)> {
-    println!("Locating files 🧭");
-    worker.init_file_handles().await;
+    worker.init_file_handles().await?;
     let (message_tx, message_rx) = mpsc::unbounded_channel::<StorageMessage>();
     let manager = StorageManager {
       worker: Arc::new(worker),
@@ -64,7 +63,7 @@ impl StorageManager {
     Ok((manager, message_tx))
   }
 
-  pub fn run(mut self) {
+  pub fn run(mut self) -> tokio::task::JoinHandle<()> {
     let mut writes: JoinSet<()> = JoinSet::new();
     let mut reads: JoinSet<()> = JoinSet::new();
 
@@ -99,13 +98,10 @@ impl StorageManager {
           let transmitter = self.manager_tx.clone();
 
           writes.spawn_blocking(move || {
-            let data_clone = data.clone();
-            let result = worker.write_piece(piece_idx, data_clone).map_err(|_| data);
+            let result = worker.write_piece(piece_idx, &data).map_err(|_| data);
 
-            let message = PieceManagerMessage::StorageResult(StorageResult::WriteResult {
-              piece_idx,
-              result: result.clone(),
-            });
+            let message =
+              PieceManagerMessage::StorageResult(StorageResult::WriteResult { piece_idx, result });
 
             let _ = transmitter.blocking_send(message);
           });
@@ -124,16 +120,13 @@ impl StorageManager {
 
             let message = PieceManagerMessage::StorageResult(StorageResult::ReadBlock {
               meta,
-              data: result
-                .as_ref()
-                .map(Clone::clone)
-                .map_err(|err| err.to_string()),
+              data: result.map_err(|err| err.to_string()),
             });
 
             let _ = transmitter.blocking_send(message);
           });
         }
       }
-    });
+    })
   }
 }

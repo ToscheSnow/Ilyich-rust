@@ -78,6 +78,7 @@ pub enum TrackerAction {
 }
 
 pub struct UdpTracker {
+  workers: crate::workers::Workers,
   session_key: u32,
 
   pending_requests: HashMap<u32, (SocketAddr, JoinHandle<()>)>,
@@ -114,6 +115,7 @@ impl UdpTracker {
     let (socket_tx, socket_rx) = mpsc::channel::<Datagram>(300);
 
     let tracker = Self {
+      workers: Default::default(),
       session_key,
       args,
       urls,
@@ -141,15 +143,20 @@ impl UdpTracker {
 
   pub fn run(mut self) -> JoinHandle<()> {
     tokio::spawn(async move {
-      let socket = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-          .await
-          .expect("couldn't make udp socket"),
-      );
+      if self.urls.is_empty() {
+        return;
+      }
+      let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        eprintln!("Could not bind UDP tracker socket");
+        return;
+      };
+      let socket = Arc::new(socket);
       let socket_rx = self.socket_rx.take().expect("run called twice");
 
-      Self::reader(Arc::clone(&socket), self.event_tx.clone());
-      Self::writer(socket, socket_rx);
+      self
+        .workers
+        .add(Self::reader(Arc::clone(&socket), self.event_tx.clone()));
+      self.workers.add(Self::writer(socket, socket_rx));
 
       let mut ticker = tokio::time::interval(Duration::from_secs(60)); // first tick is immediate
 
@@ -162,18 +169,18 @@ impl UdpTracker {
     })
   }
 
-  fn announce_all(&self) {
-    for url in &self.urls {
-      if self.failed_trackers.contains(url) {
+  fn announce_all(&mut self) {
+    for url in self.urls.clone() {
+      if self.failed_trackers.contains(&url) {
         continue;
       }
-      self.request_tracker(url.clone());
+      self.request_tracker(url);
     }
   }
 
-  fn request_tracker(&self, url: String) {
+  fn request_tracker(&mut self, url: String) {
     let events = self.event_tx.clone(); // the task gets its own clone, never self
-    tokio::spawn(async move {
+    self.workers.add(tokio::spawn(async move {
       let hostport = url
         .strip_prefix("udp://")
         .and_then(|rest| rest.split('/').next())
@@ -190,7 +197,7 @@ impl UdpTracker {
         None => TrackerEvent::ResolveFailed(url),
       };
       let _ = events.send(event).await;
-    });
+    }));
   }
 
   fn spawn(mut self) -> JoinHandle<()> {
@@ -213,7 +220,7 @@ impl UdpTracker {
             let bytes = Bytes::copy_from_slice(&buf[0..num]);
             match Self::parse_tracker_event(bytes, from) {
               Ok(event) => {
-                event_tx.send(event).await;
+                let _ = event_tx.send(event).await;
               }
               Err(error_string) => {
                 // println!("{}", error_string)
@@ -235,7 +242,11 @@ impl UdpTracker {
         peers,
         ..
       } => {
-        if !self.pending_requests.contains_key(&transaction_id) {
+        if !self
+          .pending_requests
+          .get(&transaction_id)
+          .is_some_and(|(addr, _)| *addr == to)
+        {
           return;
         }
 
@@ -245,7 +256,7 @@ impl UdpTracker {
 
         match self.tracker_states.get(&to) {
           Some(TrackerState::Connected { .. }) => {
-            self
+            let _ = self
               .peer_manager_sender
               .send(PeerManagerMessage::AttemptConnection(peers))
               .await;
@@ -258,7 +269,11 @@ impl UdpTracker {
         transaction_id,
         connection_id,
       } => {
-        if !self.pending_requests.contains_key(&transaction_id) {
+        if !self
+          .pending_requests
+          .get(&transaction_id)
+          .is_some_and(|(addr, _)| *addr == to)
+        {
           return;
         }
 
@@ -297,7 +312,7 @@ impl UdpTracker {
         timer.abort();
         self.pending_requests.remove(&transaction_id);
 
-        // println!("Received error from a tracker: {}", error_message);
+        eprintln!("Tracker failed: {}", error_message.escape_default());
         return;
       }
       TrackerEvent::RequestTimeout {
@@ -305,7 +320,7 @@ impl UdpTracker {
         action,
         transaction_id,
         tries_done,
-        connection_id,
+        ..
       } => {
         if !self.pending_requests.contains_key(&transaction_id) {
           return;
@@ -326,7 +341,7 @@ impl UdpTracker {
                 expires_at,
               }) => {
                 if expires_at <= Instant::now() {
-                  self.event_tx.send(TrackerEvent::Disconnect(to)).await;
+                  let _ = self.event_tx.send(TrackerEvent::Disconnect(to)).await;
                   self.send_connect_req(to, 0);
                 } else {
                   self.send_announce_req(to, connection_id, tries_done);
@@ -373,7 +388,9 @@ impl UdpTracker {
         })
         .await;
     });
-    self.pending_requests.insert(txid, (addr, timer));
+    if let Some((_, old)) = self.pending_requests.insert(txid, (addr, timer)) {
+      old.abort();
+    }
   }
   fn send_announce_req(&mut self, addr: SocketAddr, connection_id: u64, tries: u8) {
     if tries >= 5 {
@@ -411,7 +428,9 @@ impl UdpTracker {
         })
         .await;
     });
-    self.pending_requests.insert(txid, (addr, timer));
+    if let Some((_, old)) = self.pending_requests.insert(txid, (addr, timer)) {
+      old.abort();
+    }
   }
 
   fn writer(
@@ -423,7 +442,7 @@ impl UdpTracker {
         match socket_rx.recv().await {
           Some(resp) => {
             //  Safe: Logs the error and allows the worker thread to keep running
-            if let Err(e) = socket_writer.send_to(&resp.message, resp.to).await {
+            if let Err(_) = socket_writer.send_to(&resp.message, resp.to).await {
               // eprintln!("Failed to send UDP packet: {}", e);
               // Or return the error if inside a function that returns a Result:
               // return Err(e.into());
@@ -435,7 +454,10 @@ impl UdpTracker {
     })
   }
 
-  fn parse_tracker_event(mut message: Bytes, from: SocketAddr) -> Result<TrackerEvent, String> {
+  pub(crate) fn parse_tracker_event(
+    mut message: Bytes,
+    from: SocketAddr,
+  ) -> Result<TrackerEvent, String> {
     /*
     MESSAGE ID (4 Byte) : RESPONSE TYPE
     0                   : Connect response
@@ -444,6 +466,9 @@ impl UdpTracker {
     3                   : Error response
     */
 
+    if message.len() < 4 {
+      return Err("Short UDP response".into());
+    }
     let message_id = message.get_u32();
 
     match message_id {
@@ -516,7 +541,7 @@ impl UdpTracker {
     }
   }
 
-  fn announce_request_buffer(
+  pub(crate) fn announce_request_buffer(
     session_key: u32,
     connection_id: u64,
     TrackerAnnounceArgs {
@@ -568,7 +593,7 @@ impl UdpTracker {
     Ok((transaction_id, buf))
   }
 
-  fn connect_request_buffer() -> (u32, [u8; 16]) {
+  pub(crate) fn connect_request_buffer() -> (u32, [u8; 16]) {
     let mut buf = [0u8; 16];
     let transaction_id: u32 = rand::rng().random();
 
@@ -578,5 +603,13 @@ impl UdpTracker {
     buf[12..16].copy_from_slice(&transaction_id.to_be_bytes());
 
     (transaction_id, buf)
+  }
+}
+
+impl Drop for UdpTracker {
+  fn drop(&mut self) {
+    for (_, timer) in self.pending_requests.values() {
+      timer.abort();
+    }
   }
 }

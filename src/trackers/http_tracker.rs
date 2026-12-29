@@ -1,5 +1,5 @@
 use std::{
-  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+  net::{IpAddr, SocketAddr},
   time::Duration,
 };
 
@@ -12,13 +12,6 @@ pub struct TrackerAnnounceArgs {
   pub info_hash: [u8; 20],
   pub peer_id: [u8; 20],
   pub port: u16,
-}
-
-#[derive(Clone)]
-struct AnnounceCtx {
-  info_hash: [u8; 20],
-  peer_id: [u8; 20],
-  port: u16,
 }
 
 pub struct HttpTracker {
@@ -52,12 +45,7 @@ impl HttpTracker {
       .timeout(Duration::from_secs(15))
       .build()
       .expect("http client");
-    let ctx = AnnounceCtx {
-      info_hash: self.args.info_hash,
-      peer_id: self.args.peer_id,
-      port: self.args.port,
-    };
-
+    let ctx = self.args;
     self
       .urls
       .into_iter()
@@ -76,7 +64,7 @@ impl HttpTracker {
 }
 async fn track(
   url: String,
-  ctx: AnnounceCtx,
+  ctx: TrackerAnnounceArgs,
   client: reqwest::Client,
   stats: watch::Receiver<StatsSnapshot>,
   peer_tx: Sender<PeerManagerMessage>,
@@ -88,21 +76,14 @@ async fn track(
     let snap = stats.borrow().clone();
     let left = total_length.saturating_sub(snap.verified_bytes);
 
-    let mut full = format!(
-      "{}{}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant=200",
-      url,
-      if url.contains('?') { '&' } else { '?' },
-      url_encode(&ctx.info_hash),
-      url_encode(&ctx.peer_id),
-      ctx.port,
+    let full = announce_url(
+      &url,
+      &ctx,
       snap.uploaded_bytes,
       snap.bytes_downloaded_this_session,
       left,
+      first,
     );
-    if first {
-      full.push_str("&event=started");
-    }
-
     match announce(&client, &full).await {
       Ok((peers, _interval)) => {
         first = false;
@@ -116,31 +97,77 @@ async fn track(
         }
       }
       // failed once = this tracker is done for good, same as the TS failedTrackers set 🗑️
-      Err(_) => return,
+      Err(reason) => {
+        eprintln!("Tracker failed: {}", reason.escape_default());
+        return;
+      }
     }
 
     sleep(Duration::from_secs(120)).await;
   }
 }
 
-async fn announce(client: &reqwest::Client, url: &str) -> Result<(Vec<SocketAddr>, u64), String> {
-  let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+pub(crate) fn announce_url(
+  url: &str,
+  ctx: &TrackerAnnounceArgs,
+  uploaded: u64,
+  downloaded: u64,
+  left: u64,
+  first: bool,
+) -> String {
+  let mut full = format!(
+    "{}{}info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant=200",
+    url,
+    if url.contains('?') { '&' } else { '?' },
+    url_encode(&ctx.info_hash),
+    url_encode(&ctx.peer_id),
+    ctx.port,
+    uploaded,
+    downloaded,
+    left,
+  );
+  if first {
+    full.push_str("&event=started");
+  }
+
+  full
+}
+
+pub(crate) async fn announce(
+  client: &reqwest::Client,
+  url: &str,
+) -> Result<(Vec<SocketAddr>, u64), String> {
+  let mut resp = client
+    .get(url)
+    .send()
+    .await
+    .map_err(|e| e.without_url().to_string())?;
   if !resp.status().is_success() {
     return Err(format!("status {}", resp.status()));
   }
-  let body = resp.bytes().await.map_err(|e| e.to_string())?;
+  let mut body = Vec::new();
+  while let Some(chunk) = resp
+    .chunk()
+    .await
+    .map_err(|e| e.without_url().to_string())?
+  {
+    if body.len() + chunk.len() > 1024 * 1024 {
+      return Err("Oversized tracker response".into());
+    }
+    body.extend_from_slice(&chunk);
+  }
   parse_response(&body)
 }
 
 fn parse_response(body: &[u8]) -> Result<(Vec<SocketAddr>, u64), String> {
   let mut pos = 0;
-  let Some(B::Dict(dict)) = parse(body, &mut pos) else {
+  let Some(B::Dict(dict)) = parse(body, &mut pos, 0) else {
     return Err("bad bencode".into());
   };
   let get = |k: &[u8]| dict.iter().find(|(key, _)| key == k).map(|(_, v)| v);
 
   if let Some(B::Bytes(reason)) = get(b"failure reason") {
-    return Err(String::from_utf8_lossy(reason).into_owned());
+    return Err(String::from_utf8_lossy(&reason[..reason.len().min(512)]).into_owned());
   }
 
   let interval = match get(b"interval") {
@@ -153,13 +180,10 @@ fn parse_response(body: &[u8]) -> Result<(Vec<SocketAddr>, u64), String> {
   match get(b"peers") {
     // compact: 6 bytes per peer
     Some(B::Bytes(b)) => {
-      for c in b.chunks_exact(6) {
-        let ip = Ipv4Addr::new(c[0], c[1], c[2], c[3]);
-        peers.push(SocketAddr::new(
-          IpAddr::V4(ip),
-          u16::from_be_bytes([c[4], c[5]]),
-        ));
-      }
+      peers.extend(
+        super::parsePeerAddress::parse_ipv4_peer_address(bytes::Bytes::copy_from_slice(b))
+          .unwrap_or_default(),
+      );
     }
     // non-compact: list of dicts, empty swarms are often an empty list
     Some(B::List(list)) => {
@@ -168,6 +192,9 @@ fn parse_response(body: &[u8]) -> Result<(Vec<SocketAddr>, u64), String> {
         let ip = d.iter().find(|(k, _)| k == b"ip").map(|(_, v)| v);
         let port = d.iter().find(|(k, _)| k == b"port").map(|(_, v)| v);
         if let (Some(B::Bytes(ip)), Some(B::Int(port))) = (ip, port) {
+          if !(1..=65535).contains(port) {
+            continue;
+          }
           if let Ok(ip) = String::from_utf8_lossy(ip).parse::<IpAddr>() {
             peers.push(SocketAddr::new(ip, *port as u16));
           }
@@ -179,16 +206,13 @@ fn parse_response(body: &[u8]) -> Result<(Vec<SocketAddr>, u64), String> {
 
   // ipv6 compact: 18 bytes per peer
   if let Some(B::Bytes(b)) = get(b"peers6") {
-    for c in b.chunks_exact(18) {
-      let mut octets = [0u8; 16];
-      octets.copy_from_slice(&c[..16]);
-      peers.push(SocketAddr::new(
-        IpAddr::V6(Ipv6Addr::from(octets)),
-        u16::from_be_bytes([c[16], c[17]]),
-      ));
-    }
+    peers.extend(
+      super::parsePeerAddress::parse_ipv6_peer_address(bytes::Bytes::copy_from_slice(b))
+        .unwrap_or_default(),
+    );
   }
 
+  peers.truncate(200); // matches numwant
   Ok((peers, interval))
 }
 
@@ -213,7 +237,10 @@ enum B {
   Dict(Vec<(Vec<u8>, B)>),
 }
 
-fn parse(buf: &[u8], pos: &mut usize) -> Option<B> {
+fn parse(buf: &[u8], pos: &mut usize, depth: usize) -> Option<B> {
+  if depth > 32 {
+    return None;
+  }
   match *buf.get(*pos)? {
     b'i' => {
       *pos += 1;
@@ -226,7 +253,7 @@ fn parse(buf: &[u8], pos: &mut usize) -> Option<B> {
       *pos += 1;
       let mut items = Vec::new();
       while *buf.get(*pos)? != b'e' {
-        items.push(parse(buf, pos)?);
+        items.push(parse(buf, pos, depth + 1)?);
       }
       *pos += 1;
       Some(B::List(items))
@@ -235,10 +262,10 @@ fn parse(buf: &[u8], pos: &mut usize) -> Option<B> {
       *pos += 1;
       let mut items = Vec::new();
       while *buf.get(*pos)? != b'e' {
-        let B::Bytes(k) = parse(buf, pos)? else {
+        let B::Bytes(k) = parse(buf, pos, depth + 1)? else {
           return None;
         };
-        items.push((k, parse(buf, pos)?));
+        items.push((k, parse(buf, pos, depth + 1)?));
       }
       *pos += 1;
       Some(B::Dict(items))

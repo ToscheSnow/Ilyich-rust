@@ -15,7 +15,10 @@ use crate::stats::StatsSnapshot;
 
 const INDEX_HTML: &str = include_str!("../../assets/index.html");
 
-pub fn run(stats_board: watch::Receiver<StatsSnapshot>, addr: String) {
+pub fn run(
+  stats_board: watch::Receiver<StatsSnapshot>,
+  addr: String,
+) -> tokio::task::JoinHandle<()> {
   tokio::spawn(async move {
     let app = Router::new()
       .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -24,11 +27,14 @@ pub fn run(stats_board: watch::Receiver<StatsSnapshot>, addr: String) {
     let listener = TcpListener::bind(&addr).await.unwrap();
     let url = format!("http://{}", addr);
 
-    println!("🧭 Stats server running on http://{} ,go there to view live stats!", addr);
+    println!(
+      "🧭 Stats server running on http://{} ,go there to view live stats!",
+      addr
+    );
 
     let _ = open::that(&url);
     axum::serve(listener, app).await.unwrap();
-  });
+  })
 }
 
 async fn upgrade_socket(
@@ -46,6 +52,9 @@ async fn handle_socket(mut socket: WebSocket, stats_board: watch::Receiver<Stats
   loop {
     //operations send stats to receiver
     ticker.tick().await;
+    if stats_board.has_changed().is_err() {
+      break;
+    }
 
     let snap = stats_board.borrow().clone();
     let Ok(json) = serde_json::to_string(&snap) else {

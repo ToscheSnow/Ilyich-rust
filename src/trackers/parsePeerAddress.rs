@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use bytes::Bytes;
 
-fn parse_ipv4_peer_address(peers: Bytes) -> Result<Vec<SocketAddr>, String> {
+pub fn parse_ipv4_peer_address(peers: Bytes) -> Result<Vec<SocketAddr>, String> {
   if peers.len() % 6 != 0 {
     return Err("Invalid compact IPv4 peers".to_string());
   }

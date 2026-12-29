@@ -11,7 +11,7 @@ use tokio::{
   sync::mpsc::{self},
 };
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
@@ -55,12 +55,19 @@ impl Default for PeerState {
 }
 
 pub struct Peer {
+  swarm: super::pex_sender::Swarm,
+  view: super::pex_sender::View,
+  pex_tx: mpsc::Sender<super::pex::Discovery>,
+  pex_enabled: bool,
+  extensions: super::extensions::Extensions,
+  workers: crate::workers::Workers,
   total_pieces: u32,
 
   recon: Recon<TorrentEvent>,
 
   state: PeerState,
   pending_requests: HashMap<(u32, u32), PendingReq>,
+  last_prune: Instant,
 
   available_pieces: Arc<RwLock<Vec<u8>>>,
   available_piece_count: u32,
@@ -86,7 +93,7 @@ pub struct PeerHandle {
 
 impl PartialEq for PeerHandle {
   fn eq(&self, other: &Self) -> bool {
-    self.addr == other.addr
+    self.addr == other.addr && self.cmd_sender.same_channel(&other.cmd_sender)
   }
 }
 impl Eq for PeerHandle {}
@@ -98,6 +105,7 @@ impl Hash for PeerHandle {
 }
 
 pub struct PeerDeps {
+  pub pex_enabled: bool,
   pub total_pieces: u32,
   pub addr: SocketAddr,
   pub socket_reader: OwnedReadHalf,
@@ -105,6 +113,8 @@ pub struct PeerDeps {
 }
 
 pub struct PeerComms {
+  pub swarm: super::pex_sender::Swarm,
+  pub pex_tx: mpsc::Sender<super::pex::Discovery>,
   pub recon: Recon<TorrentEvent>,
   pub piece_manager_sender: mpsc::Sender<PieceManagerMessage>,
 }
@@ -114,20 +124,23 @@ impl Peer {
 
   pub fn new(
     PeerDeps {
+      pex_enabled,
       total_pieces,
       socket_reader,
       socket_writer,
       addr,
     }: PeerDeps,
     PeerComms {
+      swarm,
+      pex_tx,
       recon,
       piece_manager_sender,
     }: PeerComms,
   ) -> Self {
-    let (from_socket_tx, from_socket) = mpsc::channel::<Bytes>(10000); // A: reader -> peer
-    let (to_socket, to_socket_rx) = mpsc::channel::<Bytes>(10000); // B: peer -> writer
+    let (from_socket_tx, from_socket) = mpsc::channel::<Bytes>(16); // A: reader -> peer
+    let (to_socket, to_socket_rx) = mpsc::channel::<Bytes>(64); // B: peer -> writer
 
-    let (cmd_sender, cmd_receiver) = mpsc::channel::<PeerCommand>(10000);
+    let (cmd_sender, cmd_receiver) = mpsc::channel::<PeerCommand>(1024);
 
     let available_pieces = Arc::new(RwLock::new(Vec::new()));
 
@@ -137,11 +150,18 @@ impl Peer {
       cmd_sender: cmd_sender.clone(),
     };
 
-    let peer: Peer = Peer {
+    let mut peer: Peer = Peer {
+      swarm,
+      view: Default::default(),
+      pex_tx,
+      pex_enabled,
+      extensions: Default::default(),
+      workers: Default::default(),
       total_pieces,
       recon,
       state: PeerState::default(),
       pending_requests: HashMap::new(),
+      last_prune: Instant::now(),
       available_pieces: Arc::clone(&available_pieces),
       available_piece_count: 0,
       from_socket,
@@ -152,16 +172,28 @@ impl Peer {
       piece_manager_sender,
     };
 
-    Self::start_incoming_reader(socket_reader, from_socket_tx);
-    Self::start_outgoing_writer(socket_writer, to_socket_rx);
+    peer
+      .workers
+      .add(Self::start_incoming_reader(socket_reader, from_socket_tx));
+    peer
+      .workers
+      .add(Self::start_outgoing_writer(socket_writer, to_socket_rx));
 
     peer
   }
 
-  pub fn run(mut self) {
+  pub fn run(mut self) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+      let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+      tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
       loop {
         select! {
+          _ = tick.tick(), if self.pex_enabled && self.extensions.pex.is_some() => {
+            if let Some(remote) = self.extensions.pex {
+              self.view.send(Instant::now(), self.peer_handle.addr, remote, &self.swarm, &self.to_socket);
+            }
+          }
+          _ = self.to_socket.closed() => break,
           cmd = self.cmd_receiver.recv() => match cmd {
             Some(PeerCommand::Shutdown) | None => break,
             Some(cmd) => self.process_cmd(cmd).await,
@@ -170,35 +202,29 @@ impl Peer {
           msg = self.from_socket.recv() => match msg {
             Some(raw) => match parse_peer_event(raw) {
               Ok(event) => self.process_event(event).await,
-              Err(err) => {},
+              Err(_) => {},
             },
             None => break, // socket reader died 💀
           },
         }
       }
       self.disconnect();
-    });
+    })
   }
 
-  // fn start_outgoing_writer(mut writer: OwnedWriteHalf, mut to_socket_rx: mpsc::Receiver<Bytes>) {
-  //   tokio::spawn(async move {
-  //     loop {
-  //       match to_socket_rx.recv().await {
-  //         Some(bytes) => {
-  //           if writer.write_all(&bytes).await.is_err() {
-  //             break;
-  //           }
-  //         }
-  //         None => break,
-  //       }
-  //     }
-  //   });
-  // }
-
-  fn start_outgoing_writer(mut writer: OwnedWriteHalf, mut to_socket_rx: mpsc::Receiver<Bytes>) {
+  fn start_outgoing_writer(
+    mut writer: OwnedWriteHalf,
+    mut to_socket_rx: mpsc::Receiver<Bytes>,
+  ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-      let mut batch = BytesMut::with_capacity(64 * 1024);
+      let mut batch = BytesMut::new();
       while let Some(first) = to_socket_rx.recv().await {
+        if to_socket_rx.is_empty() {
+          if writer.write_all(&first).await.is_err() {
+            break;
+          }
+          continue;
+        }
         batch.extend_from_slice(&first);
         while batch.len() < 64 * 1024 {
           match to_socket_rx.try_recv() {
@@ -211,28 +237,39 @@ impl Peer {
         }
         batch.clear();
       }
-    });
+    })
   }
 
-  fn start_incoming_reader(mut reader: OwnedReadHalf, from_socket_tx: mpsc::Sender<Bytes>) {
+  fn start_incoming_reader(
+    mut reader: OwnedReadHalf,
+    from_socket_tx: mpsc::Sender<Bytes>,
+  ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-      let mut buf = BytesMut::with_capacity(64 * 1024);
+      let mut buf = BytesMut::with_capacity(4096);
       loop {
-        match reader.read_buf(&mut buf).await {
-          Ok(0) | Err(_) => {
+        let read = tokio::time::timeout(
+          std::time::Duration::from_secs(180),
+          reader.read_buf(&mut buf),
+        )
+        .await;
+        match read {
+          Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
             break;
           }
 
-          Ok(_) => {
-            while let Some(message) = Self::read_message(&mut buf) {
-              if from_socket_tx.send(message).await.is_err() {
-                return;
-              };
-            }
-          }
+          Ok(_) => loop {
+            let message = match super::extensions::read_message(&mut buf) {
+              Ok(Some(message)) => message,
+              Ok(None) => break,
+              Err(_) => return,
+            };
+            if from_socket_tx.send(message).await.is_err() {
+              return;
+            };
+          },
         }
       }
-    });
+    })
   }
 
   async fn process_cmd(&mut self, cmd: PeerCommand) {
@@ -253,6 +290,12 @@ impl Peer {
 
       PeerCommand::SendBitfield(bitfield) => {
         self.send_bitfield_buf(&bitfield).await;
+        if self.pex_enabled {
+          let _ = self
+            .to_socket
+            .send(super::extensions::handshake(false))
+            .await;
+        }
       }
 
       PeerCommand::Shutdown => {
@@ -267,21 +310,6 @@ impl Peer {
     self
       .recon
       .announce(TorrentEvent::Disconnect(self.peer_handle.clone()));
-  }
-
-  fn read_message(buf: &mut BytesMut) -> Option<Bytes> {
-    if buf.len() < 4 {
-      return None;
-    }
-
-    let length = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
-
-    if buf.len() < 4 + length {
-      return None;
-    }
-    buf.advance(4);
-    let message = buf.split_to(length).freeze();
-    Some(message)
   }
 
   async fn process_event(&mut self, message: PeerEvent) {
@@ -309,7 +337,6 @@ impl Peer {
         self.state.am_choking = false;
 
         self.send_unchoke_req().await;
-        println!("🍔 Peer is interested");
       }
 
       // done
@@ -320,15 +347,26 @@ impl Peer {
 
       // done
       PeerEvent::HAVE(piece_idx) => {
+        if piece_idx >= self.total_pieces {
+          return;
+        }
         {
           let mut bitfield = self.available_pieces.write().unwrap();
-          if !has_piece(&bitfield, piece_idx as usize) {
-            self.available_piece_count += 1;
-            add_piece(&mut bitfield, piece_idx as usize);
-          };
+          if has_piece(&bitfield, piece_idx as usize) {
+            return;
+          }
+          bitfield.resize(self.total_pieces.div_ceil(8) as usize, 0);
+          self.available_piece_count += 1;
+          add_piece(&mut bitfield, piece_idx as usize);
         }
 
-        if self.available_piece_count as u32 == self.total_pieces {
+        self
+          .recon
+          .announce(TorrentEvent::Have(self.peer_handle.clone(), piece_idx));
+        if self.available_piece_count == 1 {
+          self.send_interested_req().await;
+        }
+        if self.available_piece_count == self.total_pieces {
           // tell seeder is there
           self
             .recon
@@ -348,7 +386,11 @@ impl Peer {
         }
 
         // Make sure req is not malicious
-        if piece_idx >= self.total_pieces || length >= 65536 {
+        if piece_idx >= self.total_pieces
+          || length == 0
+          || length >= 65536
+          || offset.checked_add(length).is_none()
+        {
           return;
         }
 
@@ -374,12 +416,18 @@ impl Peer {
       } => {
         let piece_key = &(piece_idx, offset);
 
-        let solicited = self.pending_requests.remove(piece_key).is_some();
-        if solicited {
-          self.recon.announce(TorrentEvent::BlockReceive(Piece {
+        let Some(req) = self.pending_requests.get(piece_key) else {
+          return;
+        };
+        if req.length as usize != block.len() {
+          return;
+        }
+        self.pending_requests.remove(piece_key);
+        {
+          self.recon.announce(TorrentEvent::BlockReceive(BlockMeta {
             piece_idx,
             offset,
-            block: block.clone(), // refcount bump
+            length: block.len() as u32,
           }));
         }
 
@@ -395,13 +443,28 @@ impl Peer {
 
       //done
       PeerEvent::BITFIELD(bitfield) => {
+        if bitfield.len() != self.total_pieces.div_ceil(8) as usize {
+          return;
+        }
+        let mut bits = bitfield.to_vec();
+        let tail = self.total_pieces % 8;
+        if tail != 0
+          && let Some(last) = bits.last_mut()
+        {
+          *last &= 0xff << (8 - tail);
+        }
         {
           let mut curr_bitfield = self.available_pieces.write().unwrap();
-          *curr_bitfield = bitfield.into();
+          if *curr_bitfield == bits {
+            return;
+          }
+          *curr_bitfield = bits;
           self.available_piece_count = count_pieces(&curr_bitfield) as u32;
         }
 
-        self.recon.announce(TorrentEvent::Bitfield);
+        self
+          .recon
+          .announce(TorrentEvent::Bitfield(self.peer_handle.clone()));
         //Send interested Req;
         self.send_interested_req().await;
 
@@ -420,15 +483,31 @@ impl Peer {
       }
 
       //done for now
-      PeerEvent::PORT(dht_port) => {
+      PeerEvent::PORT(_) => {
         // println!("Found a dht port :{dht_port}");
         return;
       }
 
-      //done for now
-      PeerEvent::EXTENDED(extended_message_id) => {
-        // println!("Received a extendedMessageId: {extended_message_id}");
-        return;
+      PeerEvent::EXTENDED(id, payload) => {
+        if !self.pex_enabled {
+          return;
+        }
+        if id == 0 {
+          let _ = self.extensions.update(&payload, false);
+          if self.extensions.pex.is_none() {
+            self.view.disable();
+          }
+        } else if id == super::extensions::PEX && self.extensions.pex.is_some() {
+          for addr in super::pex::parse(&payload) {
+            let event = super::pex::Discovery {
+              origin: self.peer_handle.clone(),
+              addr: SocketAddr::new(addr.ip().to_canonical(), addr.port()),
+            };
+            if self.pex_tx.try_send(event).is_err() {
+              break;
+            }
+          }
+        }
       }
     }
   }
@@ -447,17 +526,21 @@ impl Peer {
     buf.put_u32(offset);
     buf.put_u32(length);
 
+    if self.last_prune.elapsed().as_secs() >= 15 {
+      self.last_prune = Instant::now();
+      self
+        .pending_requests
+        .retain(|_, req| req.sent_at.elapsed().as_secs() < 30);
+    }
     self.pending_requests.insert(
       (piece_idx, offset),
       PendingReq {
-        piece_idx,
-        offset,
         length,
         sent_at: Instant::now(),
       },
     );
 
-    self.to_socket.send(buf.freeze()).await.is_err();
+    let _ = self.to_socket.send(buf.freeze()).await;
     // mpsc channel push
   }
 
@@ -469,7 +552,7 @@ impl Peer {
     buf.put_u8(2);
 
     // mpsc outgoing push
-    self.to_socket.send(buf.freeze()).await.unwrap();
+    let _ = self.to_socket.send(buf.freeze()).await;
   }
 
   async fn send_bitfield_buf(&mut self, bitfield: &[u8]) {
@@ -479,7 +562,7 @@ impl Peer {
     buf.put_u8(5);
     buf.extend_from_slice(bitfield);
 
-    self.to_socket.send(buf.freeze()).await.unwrap();
+    let _ = self.to_socket.send(buf.freeze()).await;
   }
 
   async fn send_have_req(&mut self, piece_idx: u32) {
@@ -490,7 +573,7 @@ impl Peer {
     have_buf.put_u32(piece_idx);
 
     //req queue channel push
-    self.to_socket.send(have_buf.freeze()).await.unwrap();
+    let _ = self.to_socket.send(have_buf.freeze()).await;
   }
 
   async fn send_piece(&mut self, req: BlockMeta, block_buf: &[u8]) {
@@ -509,7 +592,7 @@ impl Peer {
     buf.extend_from_slice(block_buf);
 
     //req_queue_tx /channel push/send
-    self.to_socket.send(buf.freeze()).await.unwrap();
+    let _ = self.to_socket.send(buf.freeze()).await;
   }
 
   pub fn in_flight() {
@@ -526,7 +609,7 @@ impl Peer {
     unchoke_buf.put_u8(1);
 
     // push into req_queue_tx for the socket
-    self.to_socket.send(unchoke_buf.freeze()).await.unwrap();
+    let _ = self.to_socket.send(unchoke_buf.freeze()).await;
   }
 
   pub fn get_peer_handle(&self) -> PeerHandle {

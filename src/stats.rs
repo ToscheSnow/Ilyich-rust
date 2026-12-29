@@ -105,12 +105,13 @@ impl Stats {
         self.verified_bytes += len as u64;
       }
       TorrentEvent::BlockReceive(piece) => {
-        let length = piece.block.len() as u64;
+        let length = piece.length as u64;
         self.bytes_downloaded_this_session += length;
         self.total_bytes_have += length;
       }
 
       TorrentEvent::Connect(peer) => {
+        self.choked.insert(peer.clone());
         self.peers.insert(peer);
       }
 
@@ -132,14 +133,6 @@ impl Stats {
       }
       TorrentEvent::SeederConnect(peer) => {
         self.seeders.insert(peer);
-      }
-      TorrentEvent::DownloadComplete => {
-        tokio::spawn(async {
-          tokio::time::sleep(Duration::from_millis(2000)).await;
-
-          println!("Download complete shutting down 😪");
-          std::process::exit(0);
-        });
       }
       _ => {}
     }
@@ -208,11 +201,15 @@ impl Stats {
   // starts running
   pub fn run(mut self) -> JoinHandle<()> {
     tokio::task::spawn(async move {
-      let tick_duration = Duration::from_secs(1);
+      let tick_duration = Duration::from_millis(1000);
       let mut ticker = interval(tick_duration);
       loop {
         select! {
             Some(event) = self.recon_receiver.recv() => {
+            if matches!(event, TorrentEvent::DownloadComplete) {
+              self.update_stats_board();
+              break;
+            }
             self.process_event(event);
           },
           _ = ticker.tick() => {

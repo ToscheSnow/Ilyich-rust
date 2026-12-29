@@ -32,10 +32,6 @@ jobs:
             runner: windows-2022
             extension: ".exe"
 
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-            extension: ""
-
           - target: aarch64-apple-darwin
             runner: macos-15
             extension: ""

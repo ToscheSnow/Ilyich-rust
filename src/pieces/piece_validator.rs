@@ -35,7 +35,7 @@ impl PieceValidator {
     (validator, command_tx)
   }
 
-  pub fn run(mut self) {
+  pub fn run(mut self) -> tokio::task::JoinHandle<()> {
     let mut in_progress = JoinSet::new();
     tokio::spawn(async move {
       loop {
@@ -53,6 +53,6 @@ impl PieceValidator {
           else => break,
         }
       }
-    });
+    })
   }
 }

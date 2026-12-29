@@ -23,12 +23,10 @@ pub enum PeerEvent {
   CANCEL(BlockMeta),
 
   PORT(u16),
-  EXTENDED(u8),
+  EXTENDED(u8, Bytes),
 }
 
 pub struct PendingReq {
-  pub piece_idx: u32,
-  pub offset: u32,
   pub length: u32,
 
   pub sent_at: Instant,

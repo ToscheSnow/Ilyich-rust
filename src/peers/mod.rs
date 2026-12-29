@@ -1,7 +1,11 @@
 pub mod client;
+pub mod extensions;
 pub mod handshake_buf;
 mod normalise_addr;
 mod parse_peer_event;
 pub mod peer;
 pub mod peer_manager;
-mod verify_handshake;
+pub mod pex;
+mod pex_sender;
+pub mod privacy;
+pub mod verify_handshake;

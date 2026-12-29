@@ -1,88 +1,93 @@
-use crate::file_parsing::info_hash::get_info_hash;
-use crate::file_parsing::parser_types::{BencodeDict, BencodeVal};
+use super::parser_types::{BencodeDict, BencodeVal};
 use crate::file_worker::{FileLayout, TorrentFile, TorrentMetadata};
 
-pub fn get_meta(decoded_torrent: &BencodeDict) -> Result<TorrentMetadata, String> {
-  let info = match decoded_torrent.get("info") {
-    Some(BencodeVal::Dict(info)) => info,
-    _ => return Err("Missing or invalid info dictionary".into()),
+fn component(value: Option<&BencodeVal>) -> Result<String, String> {
+  let Some(BencodeVal::Bytes(bytes)) = value else {
+    return Err("Missing path component".into());
   };
+  let name = std::str::from_utf8(bytes).map_err(|_| "Invalid filename")?;
+  let lower = name.to_ascii_lowercase();
+  if name.is_empty()
+    || matches!(name, "." | "..")
+    || name.contains(['/', '\\', ':', '\0'])
+    || name.ends_with(['.', ' '])
+    || (lower.starts_with(".ilyich-") && lower.ends_with(".info"))
+  {
+    return Err("Unsafe path component".into());
+  }
+  Ok(name.to_owned())
+}
 
-  let info_hash = get_info_hash(decoded_torrent)?;
+fn length(dict: &BencodeDict) -> Result<u64, String> {
+  match dict.get("length") {
+    Some(BencodeVal::Int(n)) if *n >= 0 => Ok(*n as u64),
+    _ => Err("Invalid file length".into()),
+  }
+}
 
-  let name = match info.get("name") {
-    Some(BencodeVal::Bytes(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
-    _ => return Err("Missing or invalid torrent name".into()),
-  };
-
+pub fn get_meta(info: &BencodeDict, info_hash: [u8; 20]) -> Result<TorrentMetadata, String> {
+  let name = component(info.get("name"))?;
   let piece_length = match info.get("piece length") {
-    Some(BencodeVal::Int(value)) => *value,
-    _ => return Err("Missing or invalid piece length".into()),
+    Some(BencodeVal::Int(n)) if (1..=64 * 1024 * 1024).contains(n) => *n as u32,
+    _ => return Err("Invalid or oversized piece length".into()),
   };
-
-  let piece_hashes = match info.get("pieces") {
-    Some(BencodeVal::Bytes(bytes)) => bytes.clone(),
-    _ => return Err("Missing or invalid piece hashes".into()),
+  let Some(BencodeVal::Bytes(piece_hashes)) = info.get("pieces") else {
+    return Err("Missing piece hashes".into());
   };
-
-  // Single file
-  if let Some(BencodeVal::Int(length)) = info.get("length") {
-    return Ok(TorrentMetadata {
-      name,
-      piece_length: piece_length as u32,
-      piece_hashes,
-      layout: FileLayout::SingleFileLayout {
-        length: *length as u64,
-      },
-      private: None,
-      info_hash,
-    });
-  }
-
-  // Multi-file
-  let raw_files = match info.get("files") {
-    Some(BencodeVal::List(files)) => files,
-    _ => return Err("Missing or invalid files list".into()),
+  // None is reserved for malformed privacy flags. Only Some(0) enables PEX.
+  let private = match info.get("private") {
+    None | Some(BencodeVal::Int(0)) => Some(0),
+    Some(BencodeVal::Int(1)) => Some(1),
+    _ => None,
   };
-
-  let mut files: Vec<TorrentFile> = Vec::new();
-
-  for file in raw_files {
-    let file_dict = match file {
-      BencodeVal::Dict(dict) => dict,
-      _ => return Err("Invalid file entry".into()),
-    };
-
-    let length = match file_dict.get("length") {
-      Some(BencodeVal::Int(value)) => *value,
-      _ => return Err("Missing or invalid file length".into()),
-    } as u64;
-
-    let raw_path = match file_dict.get("path") {
-      Some(BencodeVal::List(path)) => path,
-      _ => return Err("Missing or invalid file path".into()),
-    };
-
-    let mut path: Vec<String> = Vec::new();
-
-    for component in raw_path {
-      match component {
-        BencodeVal::Bytes(bytes) => {
-          path.push(String::from_utf8_lossy(bytes).into_owned());
-        }
-        _ => return Err("Invalid path component".into()),
-      }
+  let (layout, total) = match (info.get("length"), info.get("files")) {
+    (Some(_), None) => {
+      let length = length(info)?;
+      (FileLayout::SingleFileLayout { length }, length)
     }
-
-    files.push(TorrentFile { length, path });
+    (None, Some(BencodeVal::List(entries))) => {
+      let mut files = Vec::new();
+      let mut total = 0u64;
+      let mut paths = std::collections::BTreeSet::new();
+      for entry in entries {
+        let BencodeVal::Dict(file) = entry else {
+          return Err("Invalid file".into());
+        };
+        let length = length(file)?;
+        total = total.checked_add(length).ok_or("Torrent length overflow")?;
+        let Some(BencodeVal::List(parts)) = file.get("path") else {
+          return Err("Invalid file path".into());
+        };
+        let path = parts
+          .iter()
+          .map(|v| component(Some(v)))
+          .collect::<Result<Vec<_>, _>>()?;
+        if path.is_empty() || !paths.insert(path.clone()) {
+          return Err("Empty or duplicate path".into());
+        }
+        files.push(TorrentFile { length, path });
+      }
+      if paths
+        .iter()
+        .zip(paths.iter().skip(1))
+        .any(|(a, b)| b.starts_with(a))
+      {
+        return Err("Conflicting paths".into());
+      }
+      (FileLayout::MultiFileLayout { files }, total)
+    }
+    _ => return Err("Expected exactly one file layout".into()),
+  };
+  let count = total.div_ceil(piece_length as u64);
+  if total == 0 || count > u32::MAX as u64 || count * 20 != piece_hashes.len() as u64 {
+    return Err("Invalid length or piece hash count".into());
   }
-
   Ok(TorrentMetadata {
-    info_hash: info_hash.into(),
     name,
-    piece_length: piece_length as u32,
-    piece_hashes,
-    layout: FileLayout::MultiFileLayout { files },
-    private: None,
+    info_hash,
+    piece_length,
+    piece_hashes: piece_hashes.clone(),
+    private,
+    layout,
   })
 }

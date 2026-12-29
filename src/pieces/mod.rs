@@ -1,3 +1,5 @@
+mod assembly;
+pub mod availability;
 pub mod bitfield;
 pub mod piece_cache;
 pub mod piece_geometry;

@@ -28,9 +28,9 @@ use crate::{
 
 const MIN_DEPTH: usize = 10;
 const MAX_DEPTH: usize = 1000;
-const TARGET_QUEUE_SECS: f64 = 4.0; // keep ~4s of data queued per peer
+const TARGET_QUEUE_SECS: f64 = 3.0; // keep ~4s of data queued per peer
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(7);
-const MEMORY_BUDGET: u64 = 125 * 1024 * 1024;
+const MEMORY_BUDGET: u64 = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct RateInfo {
@@ -45,11 +45,13 @@ pub struct Scheduler {
 
   active_peers: HashSet<PeerHandle>, // shared with PeerManager
   unchoked: HashSet<PeerHandle>,
+  checked: Vec<u8>,
   verified_pieces: Vec<u8>,
-  first_unverified: u32,
+  availability: crate::pieces::availability::Availability,
+  cursor: u32,
 
   requested: HashMap<(u32, u32), (PeerHandle, Instant)>, // (piece, offset) -> who, when
-  received: HashSet<(u32, u32)>,
+  sweep_peers: Vec<PeerHandle>,
   per_peer: HashMap<PeerHandle, usize>, // in-flight count per peer
   peer_rate: HashMap<PeerHandle, RateInfo>,
   last_sweep: Instant,
@@ -68,7 +70,7 @@ impl Scheduler {
     total_length: u64,
     piece_length: u32,
   ) -> Self {
-    let by_memory = (MEMORY_BUDGET / piece_length.max(1) as u64).clamp(4, u16::MAX as u64) as u16;
+    let by_memory = (MEMORY_BUDGET / piece_length.max(1) as u64).clamp(1, 4096) as u16;
     let num_pieces = total_length.div_ceil(piece_length as u64);
 
     Self {
@@ -77,10 +79,12 @@ impl Scheduler {
       pending: BTreeMap::new(),
       active_peers: HashSet::new(),
       unchoked: HashSet::new(),
+      checked: vec![0; num_pieces.div_ceil(8) as usize],
       verified_pieces: vec![0_u8; ((num_pieces + 7) >> 3) as usize],
-      first_unverified: 0,
+      availability: crate::pieces::availability::Availability::new(num_pieces as u32),
+      cursor: 0,
       requested: HashMap::new(),
-      received: HashSet::new(),
+      sweep_peers: Vec::new(),
       per_peer: HashMap::new(),
       peer_rate: HashMap::new(),
       last_sweep: Instant::now(),
@@ -94,7 +98,7 @@ impl Scheduler {
 
   pub fn run(mut self) -> JoinHandle<()> {
     tokio::spawn(async move {
-      let mut sweep = interval(Duration::from_secs(1));
+      let mut sweep = interval(Duration::from_millis(200));
       loop {
         select! {
           event = self.event_queue.recv() => match event {
@@ -114,15 +118,16 @@ impl Scheduler {
   //mutates state
   fn reducer(&mut self, event: TorrentEvent) {
     match event {
-      TorrentEvent::Unchoke(peer) => {
+      TorrentEvent::Unchoke(peer) if self.active_peers.contains(&peer) => {
         self.unchoked.insert(peer.clone());
-        self.schedule();
+        self.request_peer(&peer);
       }
       TorrentEvent::Choke(peer) => {
         self.unchoked.remove(&peer);
         self.release_requests_of(&peer);
       }
-      TorrentEvent::Disconnect(peer) => {
+      TorrentEvent::Disconnect(peer) | TorrentEvent::Ban(peer) => {
+        self.availability.remove(&peer);
         self.active_peers.remove(&peer);
         self.unchoked.remove(&peer);
         self.peer_rate.remove(&peer);
@@ -133,17 +138,13 @@ impl Scheduler {
           return; // late block for a piece we're no longer working on
         }
         let key = (piece.piece_idx, piece.offset);
-        self.received.insert(key);
-
-        // a re-queued duplicate may still be waiting in pending
-        if let Some(offs) = self.pending.get_mut(&piece.piece_idx) {
-          offs.retain(|o| *o != piece.offset);
-        }
-
         if let Some((peer, _)) = self.requested.remove(&key) {
           self.dec_inflight(&peer);
           self.peer_rate.entry(peer.clone()).or_default().blocks += 1;
           self.request_peer(&peer); // top this peer up right away ⚡
+        } else if let Some(offs) = self.pending.get_mut(&piece.piece_idx) {
+          // Only late responses can still have a requeued offset.
+          offs.retain(|o| *o != piece.offset);
         }
       }
       TorrentEvent::PieceComplete(piece_idx, _len) => {
@@ -162,12 +163,20 @@ impl Scheduler {
           .cooldown
           .insert(piece_idx, Instant::now() + Duration::from_secs(secs));
       }
+      TorrentEvent::Missing(idx) => add_piece(&mut self.checked, idx as usize),
       TorrentEvent::Exists(idx, _len) => {
         add_piece(&mut self.verified_pieces, idx as usize);
         self.forget_piece(idx);
       }
-      TorrentEvent::Bitfield => {
-        self.schedule();
+      TorrentEvent::Bitfield(peer) if self.active_peers.contains(&peer) => {
+        self
+          .availability
+          .replace(&peer, &peer.available_pieces.read().unwrap());
+        self.request_peer(&peer);
+      }
+      TorrentEvent::Have(peer, idx) if self.active_peers.contains(&peer) => {
+        self.availability.have(&peer, idx);
+        self.request_peer(&peer);
       }
       TorrentEvent::Connect(peer) => {
         self.active_peers.insert(peer);
@@ -184,22 +193,16 @@ impl Scheduler {
 
   /// piece finished or failed: forget every trace of it
   fn forget_piece(&mut self, piece_idx: u32) {
-    self.received.retain(|(p, _)| *p != piece_idx);
-
-    let keys: Vec<(u32, u32)> = self
-      .requested
-      .keys()
-      .filter(|(p, _)| *p == piece_idx)
-      .copied()
-      .collect();
-    for key in keys {
+    if !self.pieces_in_slot.remove(&piece_idx) {
+      return;
+    }
+    self.pending.remove(&piece_idx);
+    for block in 0..self.geometry.get_block_count(piece_idx) {
+      let key = (piece_idx, block * BLOCK_SIZE as u32);
       if let Some((peer, _)) = self.requested.remove(&key) {
         self.dec_inflight(&peer);
       }
     }
-
-    self.pending.remove(&piece_idx);
-    self.pieces_in_slot.remove(&piece_idx);
   }
 
   /// put a block back in the pool, but only if it's still wanted
@@ -210,7 +213,7 @@ impl Scheduler {
       return;
     }
     let key = (piece_idx, offset);
-    if self.received.contains(&key) || self.requested.contains_key(&key) {
+    if self.requested.contains_key(&key) {
       return;
     }
     let offs = self.pending.entry(piece_idx).or_default();
@@ -274,10 +277,12 @@ impl Scheduler {
   }
 
   fn schedule(&mut self) {
-    let peers: Vec<PeerHandle> = self.active_peers.iter().cloned().collect();
-    for peer in &peers {
-      self.request_peer(peer);
+    let mut peers = std::mem::take(&mut self.sweep_peers);
+    peers.extend(self.unchoked.iter().cloned());
+    for peer in peers.drain(..) {
+      self.request_peer(&peer);
     }
+    self.sweep_peers = peers;
   }
 
   // fill ONE peer's pipeline up to its adaptive depth
@@ -288,6 +293,9 @@ impl Scheduler {
 
     let limit = self.in_flight_limit(peer);
     let mut inflight = *self.per_peer.get(peer).unwrap_or(&0);
+    if inflight >= limit {
+      return;
+    }
     let has = peer.available_pieces.read().unwrap();
 
     while inflight < limit {
@@ -326,12 +334,12 @@ impl Scheduler {
   }
 
   // next block this peer can serve: pieces already open first, then open a new one
-  fn next_for(&mut self, has: &Vec<u8>) -> Option<(u32, u32)> {
+  fn next_for(&mut self, has: &[u8]) -> Option<(u32, u32)> {
     loop {
       // 1) blocks from pieces that already hold a slot (lowest piece first)
       let mut found: Option<(u32, u32)> = None;
       for (idx, offs) in self.pending.iter_mut() {
-        if offs.is_empty() || !Self::peer_has(has, *idx) {
+        if offs.is_empty() || !has_piece(has, *idx as usize) {
           continue;
         }
         found = Some((*idx, offs.pop().unwrap()));
@@ -360,27 +368,134 @@ impl Scheduler {
     self.pending.insert(piece, offs);
   }
 
-  // lowest index this peer has, rarest-first is the upgrade for later
-  fn pick_new_piece(&mut self, has: &Vec<u8>) -> Option<u32> {
-    if self.pieces_in_slot.len() as u16 >= self.max_active_pieces {
+  // Scan only when opening a slot. Rotate the first candidate on ties.
+  fn pick_new_piece(&mut self, has: &[u8]) -> Option<u32> {
+    if self.pieces_in_slot.len() >= self.max_active_pieces as usize {
       return None;
     }
-
-    while has_piece(&self.verified_pieces, self.first_unverified as usize) {
-      self.first_unverified += 1;
-    }
-
     let now = Instant::now();
-    (self.first_unverified..self.total_pieces).find(|p| {
-      !has_piece(&self.verified_pieces, *p as usize)
-        && !self.pieces_in_slot.contains(p)
-        && self.cooldown.get(p).map_or(true, |t| *t <= now)
-        && Self::peer_has(has, *p)
-    })
+    let mut best = None;
+    let mut rarity = u32::MAX;
+    // Skip eight ineligible pieces at once. Split the cursor byte across the wrap.
+    'scan: for (start, end) in [(self.cursor, self.total_pieces), (0, self.cursor)] {
+      for byte in start / 8..end.div_ceil(8).min(has.len() as u32) {
+        let i = byte as usize;
+        let mut bits = has[i] & self.checked[i] & !self.verified_pieces[i];
+        while bits != 0 {
+          let bit = bits.leading_zeros();
+          bits &= !(0x80 >> bit);
+          let idx = byte * 8 + bit;
+          if idx < start || idx >= end {
+            continue;
+          }
+          let count = self.availability.counts[idx as usize];
+          if count == 0
+            || count >= rarity
+            || self.pieces_in_slot.contains(&idx)
+            || self.cooldown.get(&idx).is_some_and(|t| *t > now)
+          {
+            continue;
+          }
+          best = Some(idx);
+          rarity = count;
+          if count == 1 {
+            break 'scan;
+          }
+        }
+      }
+    }
+    if let Some(idx) = best {
+      self.cursor = (idx + 1) % self.total_pieces;
+    }
+    best
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::sync::{Arc, RwLock};
+
+  fn peer(port: u16, bits: u8) -> PeerHandle {
+    PeerHandle {
+      cmd_sender: tokio::sync::mpsc::channel(2).0,
+      addr: ([127, 0, 0, 1], port).into(),
+      available_pieces: Arc::new(RwLock::new(vec![bits])),
+    }
   }
 
-  // peers start with an empty bitfield, so guard the index before has_piece
-  fn peer_has(bits: &Vec<u8>, piece: u32) -> bool {
-    (piece as usize) / 8 < bits.len() && has_piece(bits, piece as usize)
+  #[test]
+  fn rarest_first() {
+    let mut s = Scheduler::new(tokio::sync::mpsc::unbounded_channel().1, 3 * 32768, 32768);
+    let a = peer(1, 255);
+    let b = peer(2, 192);
+    for p in [&a, &b] {
+      s.reducer(TorrentEvent::Connect(p.clone()));
+      s.reducer(TorrentEvent::Bitfield(p.clone()));
+      s.reducer(TorrentEvent::Bitfield(p.clone()));
+    }
+    assert!(s.unchoked.is_empty());
+    assert_eq!(s.pick_new_piece(&[255]), None);
+    for idx in 0..3 {
+      s.reducer(TorrentEvent::Missing(idx));
+    }
+    assert_eq!(s.availability.counts, [2, 2, 1]);
+    assert_eq!(s.next_for(&[255]), Some((2, 0)));
+    s.reducer(TorrentEvent::Have(b.clone(), 2));
+    s.reducer(TorrentEvent::Have(b.clone(), 2));
+    s.reducer(TorrentEvent::Have(b.clone(), 9));
+    assert_eq!(s.availability.counts, [2, 2, 2]);
+    assert_eq!(s.next_for(&[255]), Some((2, 16384)));
+    assert_eq!(s.pick_new_piece(&[255]), Some(0));
+    assert_eq!(s.pick_new_piece(&[255]), Some(1));
+    *b.available_pieces.write().unwrap() = vec![128];
+    s.reducer(TorrentEvent::Bitfield(b.clone()));
+    assert_eq!(s.availability.counts, [2, 1, 1]);
+    s.reducer(TorrentEvent::Ban(b.clone()));
+    s.reducer(TorrentEvent::Disconnect(b.clone()));
+    s.reducer(TorrentEvent::Connect(peer(2, 0)));
+    s.reducer(TorrentEvent::Have(b, 0));
+    assert_eq!(s.availability.counts, [1, 1, 1]);
+    s.reducer(TorrentEvent::Exists(0, 32768));
+    s.reducer(TorrentEvent::PieceFail(1));
+    assert_eq!(s.pick_new_piece(&[255]), None);
+    s.cooldown.clear();
+    assert_eq!(s.pick_new_piece(&[128]), None);
+    s.max_active_pieces = 1;
+    assert_eq!(s.pick_new_piece(&[255]), None);
+  }
+
+  #[test]
+  fn rarest_wrap_and_limits() {
+    let mut s = Scheduler::new(tokio::sync::mpsc::unbounded_channel().1, 17 * 16384, 16384);
+    s.availability.counts.fill(2);
+    s.checked.fill(255);
+    s.cursor = 9;
+    assert_eq!(s.pick_new_piece(&[1, 0, 255]), Some(16));
+    assert_eq!(s.pick_new_piece(&[1, 0, 255]), Some(7));
+    s.availability.counts[2] = 1;
+    assert_eq!(s.pick_new_piece(&[255, 255, 255]), Some(2));
+    assert_eq!(s.pick_new_piece(&[0, 0, 127]), None);
+    let large = Scheduler::new(
+      tokio::sync::mpsc::unbounded_channel().1,
+      128 << 20,
+      64 << 20,
+    );
+    assert_eq!(large.max_active_pieces, 1);
+  }
+
+  #[test]
+  fn late_response_clears_requeued_block() {
+    let mut s = Scheduler::new(tokio::sync::mpsc::unbounded_channel().1, 32768, 32768);
+    s.open_piece(0);
+    assert_eq!(s.next_for(&[128]), Some((0, 0)));
+    s.requeue(0, 0);
+    s.reducer(TorrentEvent::BlockReceive(BlockMeta {
+      piece_idx: 0,
+      offset: 0,
+      length: 16384,
+    }));
+    assert_eq!(s.next_for(&[128]), Some((0, 16384)));
+    assert_eq!(s.next_for(&[128]), None);
   }
 }

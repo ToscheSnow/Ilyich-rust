@@ -30,6 +30,8 @@ pub fn build() -> (Recon<TorrentEvent>, Receivers) {
 
   let scheduler_rx = b.subscribe([
     Topic::Have,
+    Topic::Missing,
+    Topic::Ban,
     Topic::Bitfield,
     Topic::Unchoke,
     Topic::Disconnect,

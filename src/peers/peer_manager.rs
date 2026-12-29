@@ -1,4 +1,9 @@
-use std::{collections::HashSet, net::SocketAddr, time::Duration};
+use super::pex;
+use std::{
+  collections::{HashMap, HashSet, VecDeque},
+  net::SocketAddr,
+  time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use tokio::{
@@ -20,19 +25,21 @@ use tokio::sync::mpsc;
 use crate::{
   event::event::TorrentEvent,
   peers::{
-    peer::{
-      Peer,
-      PeerCommand::{self, SendBitfield},
-      PeerComms, PeerDeps, PeerHandle,
-    },
+    peer::{Peer, PeerCommand, PeerComms, PeerDeps, PeerHandle},
     verify_handshake::{HandshakeRes, verify_handshake},
   },
   pieces::{bitfield::add_piece, piece_manager::PieceManagerMessage},
   recon::Recon,
 };
 
-#[derive(Clone)]
+const MAX_PEERS: usize = 128;
+const MAX_DIALS: usize = 32;
+const MAX_WAITING: usize = 1024;
+
 pub struct PeerRequirements {
+  swarm: super::pex_sender::Swarm,
+  pex_tx: Sender<pex::Discovery>,
+  allow_pex: bool,
   piece_manager_sender: Sender<PieceManagerMessage>,
   recon: Recon<TorrentEvent>,
   total_pieces: u32,
@@ -40,12 +47,24 @@ pub struct PeerRequirements {
 
 pub enum PeerManagerMessage {
   AttemptConnection(Vec<SocketAddr>),
-  ConnectionSuccessful(SocketAddr, PeerHandle),
+  ConnectionSuccessful(SocketAddr, Box<Peer>),
   ConnectionFailed(SocketAddr),
 }
 
 pub struct PeerManager {
+  swarm: super::pex_sender::Swarm,
+  pex_tx: Sender<pex::Discovery>,
+  pex_rx: mpsc::Receiver<pex::Discovery>,
+  pex_dials: HashSet<SocketAddr>,
+  cooldown: HashMap<SocketAddr, Instant>,
+  banned: HashSet<SocketAddr>,
+  #[cfg(test)]
+  pub test_target: Option<SocketAddr>,
+  allow_pex: bool,
+  workers: crate::workers::Workers,
   connecting_peers: HashSet<SocketAddr>,
+  waiting: VecDeque<SocketAddr>,
+  queued: HashSet<SocketAddr>,
   bitfield: Vec<u8>,
   active_peers: HashSet<PeerHandle>,
   handshake_buf: Bytes,
@@ -61,24 +80,52 @@ pub struct PeerManager {
 }
 
 impl PeerManager {
-  fn connect_peers(&mut self, peers: Vec<SocketAddr>) {
-    let peer_reqs = PeerRequirements {
+  fn has_room(&self) -> bool {
+    self.connecting_peers.len() < MAX_DIALS
+      && self.connecting_peers.len() + self.active_peers.len() < MAX_PEERS
+  }
+
+  fn known(&self, addr: &SocketAddr) -> bool {
+    self.banned.contains(addr)
+      || self.connecting_peers.contains(addr)
+      || self.active_peers.iter().any(|p| p.addr == *addr)
+  }
+
+  fn enqueue(&mut self, peers: Vec<SocketAddr>) {
+    for peer in peers {
+      if self.waiting.len() == MAX_WAITING {
+        break;
+      }
+      let addr = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+      if addr.port() != 0 && !self.known(&addr) && self.queued.insert(addr) {
+        self.waiting.push_back(addr);
+      }
+    }
+  }
+
+  fn dial(&mut self, addr: SocketAddr, from_pex: bool) {
+    if self.known(&addr) {
+      return;
+    }
+    if from_pex {
+      self.pex_dials.insert(addr);
+      pex::debug("accepted", addr);
+    }
+    self.connecting_peers.insert(addr);
+    let requirements = PeerRequirements {
+      swarm: self.swarm.clone(),
+      pex_tx: self.pex_tx.clone(),
+      allow_pex: self.allow_pex,
       piece_manager_sender: self.piece_manager_sender.clone(),
       recon: self.recon.clone(),
       total_pieces: self.total_pieces,
     };
-
-    for peer_address in peers {
-      if !self.connecting_peers.contains(&peer_address) {
-        self.connecting_peers.insert(peer_address);
-        Self::connect_peer(
-          peer_address,
-          self.handshake_buf.clone(),
-          self.message_sender.clone(),
-          peer_reqs.clone(),
-        );
-      }
-    }
+    self.workers.add(Self::connect_peer(
+      addr,
+      self.handshake_buf.clone(),
+      self.message_sender.clone(),
+      requirements,
+    ));
   }
 
   fn connect_peer(
@@ -86,6 +133,9 @@ impl PeerManager {
     handshake_buf: Bytes,
     reply_sender: tokio::sync::mpsc::Sender<PeerManagerMessage>,
     PeerRequirements {
+      swarm,
+      pex_tx,
+      allow_pex,
       piece_manager_sender,
       recon,
       total_pieces,
@@ -93,6 +143,9 @@ impl PeerManager {
   ) -> JoinHandle<()> {
     tokio::spawn(async move {
       let Ok(stream) = Self::connect_addr(peer_address).await else {
+        let _ = reply_sender
+          .send(PeerManagerMessage::ConnectionFailed(peer_address))
+          .await;
         return;
       };
 
@@ -100,10 +153,16 @@ impl PeerManager {
 
       let Ok(handshake_res) = Self::do_handshake(&mut writer, &mut reader, handshake_buf).await
       else {
+        let _ = reply_sender
+          .send(PeerManagerMessage::ConnectionFailed(peer_address))
+          .await;
         return;
       };
 
-      if !handshake_res.is_successful {
+      if !handshake_res.is_successful
+        || handshake_res.remote_peer_id.as_deref()
+          == Some(super::client::CLIENT_ID_BYTES.as_slice())
+      {
         let _ = reply_sender
           .send(PeerManagerMessage::ConnectionFailed(peer_address))
           .await;
@@ -111,6 +170,7 @@ impl PeerManager {
       }
 
       let deps: PeerDeps = PeerDeps {
+        pex_enabled: allow_pex && handshake_res.supports_extensions,
         addr: peer_address,
         socket_reader: reader,
         socket_writer: writer,
@@ -118,6 +178,8 @@ impl PeerManager {
       };
 
       let peer_comms: PeerComms = PeerComms {
+        swarm,
+        pex_tx,
         piece_manager_sender,
         recon,
       };
@@ -128,13 +190,9 @@ impl PeerManager {
       let _ = reply_sender
         .send(PeerManagerMessage::ConnectionSuccessful(
           peer_address,
-          peer.get_peer_handle(),
+          Box::new(peer),
         ))
         .await;
-
-      peer.run();
-
-      //start running the peer loop
     })
   }
 
@@ -143,21 +201,15 @@ impl PeerManager {
     reader: &mut OwnedReadHalf,
     handshake_buf: Bytes,
   ) -> Result<HandshakeRes, String> {
-    writer.write_all(&handshake_buf).await;
-
-    match timeout(
-      Duration::from_secs(5),
-      Self::read_handshake(reader, handshake_buf),
-    )
+    timeout(Duration::from_secs(10), async {
+      writer
+        .write_all(&handshake_buf)
+        .await
+        .map_err(|e| e.to_string())?;
+      Ok(Self::read_handshake(reader, handshake_buf).await)
+    })
     .await
-    {
-      Ok(res) => {
-        return Ok(res);
-      }
-      Err(_) => {
-        return Err(format!("Peer handshake timed_out"));
-      }
-    }
+    .map_err(|_| "Handshake timed out".to_string())?
   }
 
   async fn read_handshake(reader: &mut OwnedReadHalf, sent_bytes: Bytes) -> HandshakeRes {
@@ -185,9 +237,9 @@ impl PeerManager {
 
   fn start_listening(&mut self) {}
 
-  pub fn run(mut self) {
+  pub fn run(mut self) -> JoinHandle<()> {
     self.start_listening();
-    Self::spawn(self);
+    Self::spawn(self)
   }
 
   pub fn new(
@@ -196,11 +248,25 @@ impl PeerManager {
     recon_listener: UnboundedReceiver<TorrentEvent>,
     piece_manager_sender: Sender<PieceManagerMessage>,
     total_pieces: u32,
+    allow_pex: bool,
   ) -> (Self, tokio::sync::mpsc::Sender<PeerManagerMessage>) {
-    let (message_sender, message_receiver) = tokio::sync::mpsc::channel::<PeerManagerMessage>(6000);
+    let (message_sender, message_receiver) = tokio::sync::mpsc::channel::<PeerManagerMessage>(256);
 
+    let (pex_tx, pex_rx) = mpsc::channel(500);
     let manager: PeerManager = PeerManager {
+      pex_tx,
+      swarm: Default::default(),
+      pex_rx,
+      pex_dials: HashSet::new(),
+      cooldown: HashMap::new(),
+      banned: HashSet::new(),
+      #[cfg(test)]
+      test_target: None,
+      allow_pex,
+      workers: Default::default(),
       connecting_peers: HashSet::new(),
+      waiting: VecDeque::new(),
+      queued: HashSet::new(),
       active_peers: HashSet::new(),
       handshake_buf,
       message_receiver,
@@ -218,20 +284,51 @@ impl PeerManager {
   fn spawn(mut self) -> JoinHandle<()> {
     tokio::spawn(async move {
       loop {
+        while self.has_room() {
+          let Some(addr) = self.waiting.pop_front() else {
+            break;
+          };
+          self.queued.remove(&addr);
+          self.dial(addr, false);
+        }
         select! {
+          Some(pex::Discovery { origin, addr }) = self.pex_rx.recv(),
+            if self.allow_pex && self.has_room() && self.pex_dials.len() < 15 => {
+            pex::debug("discovered", addr);
+            let eligible = pex::eligible(addr);
+            #[cfg(test)]
+            let eligible = eligible || self.test_target == Some(addr);
+            if !eligible || origin.addr == addr || !self.active_peers.contains(&origin) {
+              continue;
+            }
+            let now = Instant::now();
+            self.cooldown.retain(|_, until| *until > now);
+            if self.cooldown.contains_key(&addr) || self.cooldown.len() >= 4096 {
+              continue;
+            }
+            self.dial(addr, true);
+          }
           res = self.recon_listener.recv() => {
             match res {
               Some(msg) => match msg {
-                TorrentEvent::Ban(_) => {}
+                TorrentEvent::Ban(peer) => {
+                  self.banned.insert(peer.addr);
+                  self.swarm.write().unwrap().remove(&peer.addr);
+                  self.active_peers.remove(&peer);
+                  self.cooldown.remove(&peer.addr);
+                  let _ = peer.cmd_sender.try_send(PeerCommand::Shutdown);
+                }
                 TorrentEvent::DownloadComplete => return,
                 TorrentEvent::Disconnect(peer) => {
-                 self.active_peers.remove(&peer);
+                 if self.active_peers.remove(&peer) {
+                   self.swarm.write().unwrap().remove(&peer.addr);
+                 }
                 }
 
                 TorrentEvent::PieceComplete(piece_idx,_) => {
                   add_piece(&mut self.bitfield, piece_idx as usize);
                   for peer_handle in &self.active_peers {
-                   let _ =  peer_handle.cmd_sender.send(crate::peers::peer::PeerCommand::Have(piece_idx)).await;
+                   let _ = peer_handle.cmd_sender.try_send(PeerCommand::Have(piece_idx));
                   };
                 }
 
@@ -246,21 +343,32 @@ impl PeerManager {
             }
           },
 
-          res= self.message_receiver.recv()=> {
+          res = self.message_receiver.recv() => {
             match res {
               Some(res) => match res {
                 PeerManagerMessage::AttemptConnection(peers) => {
-                  self.connect_peers(peers);
+                  self.enqueue(peers);
                 }
                 PeerManagerMessage::ConnectionFailed(addr) => {
+                  if self.pex_dials.remove(&addr) {
+                    self.cooldown.insert(addr, Instant::now() + Duration::from_secs(60));
+                  }
                   self.connecting_peers.remove(&addr);
                 }
                 PeerManagerMessage::ConnectionSuccessful(addr, peer) => {
-                  let announced_peer = peer.clone();
-                  let _ = peer.cmd_sender.send(PeerCommand::SendBitfield(Bytes::copy_from_slice(&self.bitfield))).await;
                   self.connecting_peers.remove(&addr);
-                  self.active_peers.insert(peer);
-                  self.recon.announce(TorrentEvent::Connect(announced_peer));
+                  let from_pex = self.pex_dials.remove(&addr);
+                  if self.banned.contains(&addr) { continue; }
+                  if from_pex { pex::debug("handshaken", addr); }
+                  let handle = peer.get_peer_handle();
+                  let bitfield = Bytes::copy_from_slice(&self.bitfield);
+                  let _ = handle.cmd_sender.try_send(PeerCommand::SendBitfield(bitfield));
+                  if self.allow_pex && pex::eligible(addr) {
+                    self.swarm.write().unwrap().insert(addr);
+                  }
+                  self.active_peers.insert(handle.clone());
+                  self.recon.announce(TorrentEvent::Connect(handle));
+                  self.workers.add(peer.run());
                 }
               },
               None => break,
@@ -270,4 +378,32 @@ impl PeerManager {
       }
     })
   }
+}
+
+#[test]
+fn bounded_tracker_dials() {
+  let (recon, receivers) = crate::event::get_event_receivers::build();
+  let (mut manager, _) = PeerManager::new(
+    Bytes::new(),
+    recon,
+    receivers.peers_rx,
+    mpsc::channel(1).0,
+    1,
+    false,
+  );
+  manager.enqueue(vec![
+    "[::ffff:127.0.0.1]:1".parse().unwrap(),
+    "127.0.0.1:1".parse().unwrap(),
+  ]);
+  assert_eq!(manager.waiting.len(), 1);
+  manager.enqueue(
+    (1..=2000)
+      .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+      .collect(),
+  );
+  assert_eq!(manager.waiting.len(), MAX_WAITING);
+  manager
+    .connecting_peers
+    .extend(manager.waiting.iter().take(MAX_DIALS).copied());
+  assert!(!manager.has_room());
 }

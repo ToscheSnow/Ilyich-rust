@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io::ErrorKind::NotFound, path::PathBuf, sync::Arc};
+use std::{io::ErrorKind::NotFound, path::PathBuf};
 
 use bytes::{Bytes, BytesMut};
 use std::fs::OpenOptions;
@@ -7,13 +7,12 @@ pub struct DiskFile {
   start_offset: u64,
   length: u64,
   path: PathBuf,
+  handle: Option<std::fs::File>,
 }
 
 pub struct FileWorker {
   files: Vec<DiskFile>,
   piece_length: u32,
-  file_handles: HashMap<PathBuf, Arc<std::fs::File>>,
-  meta: TorrentMetadata,
   dir_path: PathBuf,
 }
 
@@ -40,32 +39,30 @@ pub enum FileLayout {
 }
 
 impl FileWorker {
-  pub fn new(meta: TorrentMetadata, dir_path: PathBuf) -> Self {
+  pub fn new(meta: &TorrentMetadata, dir_path: PathBuf) -> Self {
     let piece_length = meta.piece_length;
 
     let mut manager = Self {
       piece_length,
-      file_handles: HashMap::new(),
       dir_path,
       files: Vec::new(),
-      meta,
     };
 
-    println!("Resolving file paths 📁");
-    manager.init_file_paths();
+    manager.init_file_paths(meta);
 
     manager
   }
 
-  fn init_file_paths(&mut self) {
-    match &self.meta.layout {
+  fn init_file_paths(&mut self, meta: &TorrentMetadata) {
+    match &meta.layout {
       FileLayout::SingleFileLayout { length } => {
         self.files.push(DiskFile {
+          handle: None,
           start_offset: 0,
           length: *length,
 
           // join directory path with file_path
-          path: self.dir_path.join(PathBuf::from(&self.meta.name)),
+          path: self.dir_path.join(PathBuf::from(&meta.name)),
         });
       }
 
@@ -83,6 +80,7 @@ impl FileWorker {
 
           //Make a DiskFile and store into files
           self.files.push(DiskFile {
+            handle: None,
             start_offset: last_end,
             length: curr.length,
             path,
@@ -95,7 +93,14 @@ impl FileWorker {
   }
 
   pub async fn init_file_handles(&mut self) -> std::io::Result<()> {
-    for DiskFile { length, path, .. } in &self.files {
+    for DiskFile {
+      length,
+      path,
+      handle,
+      ..
+    } in &mut self.files
+    {
+      let path = &*path;
       let Some(parent_dir) = path.parent() else {
         return Err(std::io::Error::new(
           std::io::ErrorKind::InvalidData,
@@ -103,6 +108,22 @@ impl FileWorker {
         ));
       };
 
+      // A valid relative path can still point outside the download via a symlink.
+      let mut current = self.dir_path.clone();
+      for part in path
+        .strip_prefix(&self.dir_path)
+        .map_err(std::io::Error::other)?
+      {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+          Ok(meta) if meta.is_symlink() || (current == *path && !meta.is_file()) => {
+            return Err(std::io::Error::other("Unsafe download path"));
+          }
+          Ok(_) => {}
+          Err(err) if err.kind() == NotFound => break,
+          Err(err) => return Err(err),
+        }
+      }
       tokio::fs::create_dir_all(parent_dir).await?;
 
       let file_handle = match OpenOptions::new().read(true).write(true).open(path) {
@@ -114,7 +135,7 @@ impl FileWorker {
           let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create_new(true)
             .open(path)?;
 
           file.set_len(*length)?;
@@ -125,36 +146,32 @@ impl FileWorker {
         Err(err) => return Err(err),
       };
 
-      self
-        .file_handles
-        .insert(path.clone(), Arc::new(file_handle));
+      *handle = Some(file_handle);
     }
 
     Ok(())
   }
 
-  pub fn write_piece(&self, piece_idx: u32, piece_buf: Bytes) -> Result<(), std::io::Error> {
+  fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = &DiskFile> {
+    let first = self
+      .files
+      .partition_point(|file| file.start_offset + file.length <= start);
+    self.files[first..]
+      .iter()
+      .take_while(move |file| file.start_offset < end)
+  }
+
+  pub fn write_piece(&self, piece_idx: u32, piece_buf: &[u8]) -> Result<(), std::io::Error> {
     let piece_offset: u64 = self.piece_length as u64 * piece_idx as u64;
     let piece_end: u64 = piece_offset + piece_buf.len() as u64;
     for DiskFile {
       start_offset,
       length,
-      path: file_path,
-    } in &self.files
+      handle,
+      ..
+    } in self.overlapping(piece_offset, piece_end)
     {
-      if *start_offset + *length <= piece_offset.into() {
-        continue;
-      };
-
-      if piece_end <= *start_offset {
-        continue;
-      };
-
-      let file_handle = self
-        .file_handles
-        .get(file_path)
-        .expect("Files are opened before io");
-
+      let file_handle = handle.as_ref().expect("Files are opened before io");
       let (start, end) = interval_intersection(
         piece_offset,
         piece_end,
@@ -194,17 +211,11 @@ impl FileWorker {
     for DiskFile {
       start_offset: file_offset,
       length: file_length,
-      path: file_path,
-    } in &self.files
+      handle,
+      ..
+    } in self.overlapping(piece_offset, piece_end)
     {
-      if piece_offset as u64 >= file_offset + file_length {
-        continue;
-      };
-
-      if piece_end <= *file_offset {
-        continue;
-      };
-
+      let file_handle = handle.as_ref().expect("Files are opened before io");
       let (start, end) = interval_intersection(
         piece_offset,
         piece_end,
@@ -214,11 +225,6 @@ impl FileWorker {
 
       let buf_offset = (start - piece_offset as u64) as usize;
       let buf_end = (end - piece_offset as u64) as usize;
-
-      let file_handle = self
-        .file_handles
-        .get(file_path)
-        .expect("Files are opened before io");
 
       read_exact(
         file_handle,
@@ -292,4 +298,35 @@ fn read_exact(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std:
   }
 
   Ok(())
+}
+
+#[tokio::test]
+async fn cross_file_io() {
+  let dir = std::env::temp_dir().join(format!("ilyich-{}", rand::random::<u64>()));
+  let files = [2, 0, 3, 4, 1]
+    .into_iter()
+    .enumerate()
+    .map(|(i, length)| TorrentFile {
+      length,
+      path: vec![i.to_string()],
+    })
+    .collect();
+  let meta = TorrentMetadata {
+    name: "test".into(),
+    piece_length: 4,
+    layout: FileLayout::MultiFileLayout { files },
+    info_hash: [0; 20],
+    piece_hashes: Bytes::new(),
+    private: None,
+  };
+  let mut worker = FileWorker::new(&meta, dir.clone());
+  worker.init_file_handles().await.unwrap();
+  worker.write_piece(1, b"efgh").unwrap();
+  worker.write_piece(0, b"abcd").unwrap();
+  worker.write_piece(2, b"ij").unwrap();
+  assert_eq!(&worker.read_block(0, 1, 8).unwrap()[..], b"bcdefghi");
+  assert_eq!(std::fs::read(dir.join("2")).unwrap(), b"cde");
+  assert_eq!(std::fs::read(dir.join("4")).unwrap(), b"j");
+  drop(worker);
+  std::fs::remove_dir_all(dir).unwrap();
 }
